@@ -1,0 +1,397 @@
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+index 2da6f5c..491082c 100644
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -4,6 +4,7 @@
+ #include "d3d11_texture.h"
+ 
+ #include "../util/util_shared_res.h"
++#include "../util/util_hwnarrow.h"
+ #include "../util/util_win32_compat.h"
+ 
+ namespace dxvk {
+@@ -126,6 +127,14 @@ namespace dxvk {
+         imageInfo.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+     }
+ 
++    // HyperWin: a render target or depth buffer that is also sampled declares the fragment
++    // shader only, so the barriers after a pass that writes it do not wait for vertex or
++    // compute work (util_hwnarrow.h). Storage images keep every stage.
++    if (hwNarrowStages()
++     && (m_desc.BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL))
++     && !(imageInfo.usage & VK_IMAGE_USAGE_STORAGE_BIT))
++      imageInfo.stages &= ~(pDevice->GetEnabledShaderStages() & ~VkPipelineStageFlags(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT));
++
+     // Multi-plane formats need views to be created with color formats, and
+     // may not report all relevant usage flags as supported on their own.
+     // Also, enable sampled bit to enable use with video processor APIs.
+diff --git a/src/d3d9/d3d9_common_texture.cpp b/src/d3d9/d3d9_common_texture.cpp
+index 9d5fe38..5a2bd45 100644
+--- a/src/d3d9/d3d9_common_texture.cpp
++++ b/src/d3d9/d3d9_common_texture.cpp
+@@ -4,6 +4,7 @@
+ #include "d3d9_device.h"
+ 
+ #include "../util/util_shared_res.h"
++#include "../util/util_hwnarrow.h"
+ #include "../util/util_win32_compat.h"
+ 
+ #include <algorithm>
+@@ -465,6 +466,11 @@ namespace dxvk {
+                        |  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+     }
+ 
++    // HyperWin: see util_hwnarrow.h. Render targets and depth buffers declare the fragment
++    // shader only; a vertex texture fetch of one still gets a barrier from hazard tracking.
++    if (hwNarrowStages() && (isRT || isDS) && !(imageInfo.usage & VK_IMAGE_USAGE_STORAGE_BIT))
++      imageInfo.stages &= ~(m_device->GetEnabledShaderStages() & ~VkPipelineStageFlags(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT));
++
+     if (ResourceType == D3DRTYPE_CUBETEXTURE)
+       imageInfo.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+ 
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 7c6a4c8..95c4beb 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "dxvk_device.h"
+ #include "dxvk_context.h"
++#include "../util/util_hwnarrow.h"
+ 
+ namespace dxvk {
+   
+@@ -6230,9 +6231,28 @@ namespace dxvk {
+       // with resources that were not tracked due to perf reasons.
+       if (!unsynchronized) {
+         if (m_renderPassBarrierSrc.stages) {
+-          accessMemory(DxvkCmdBuffer::ExecBuffer,
+-            m_renderPassBarrierSrc.stages, m_renderPassBarrierSrc.access,
+-            m_renderPassBarrierDst.stages, m_renderPassBarrierDst.access);
++          VkPipelineStageFlags dstStages = m_renderPassBarrierDst.stages;
++
++          // HyperWin: only shaders that can write memory need the write-after-read barrier.
++          // Defer its vertex, tessellation, geometry and compute part (util_hwnarrow.h).
++          if (hwNarrowStages() && !m_hwWarWide) {
++            VkPipelineStageFlags deferred = dstStages & (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT
++              | VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT
++              | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++
++            if (deferred) {
++              m_hwWarPending.stages |= m_renderPassBarrierSrc.stages;
++              m_hwWarPending.access |= m_renderPassBarrierSrc.access;
++              m_hwWarPendingDst |= deferred;
++              dstStages &= ~deferred;
++            }
++          }
++
++          if (dstStages) {
++            accessMemory(DxvkCmdBuffer::ExecBuffer,
++              m_renderPassBarrierSrc.stages, m_renderPassBarrierSrc.access,
++              dstStages, m_renderPassBarrierDst.access);
++          }
+ 
+           m_renderPassBarrierSrc = DxvkGlobalPipelineBarrier();
+         }
+@@ -8242,6 +8262,7 @@ namespace dxvk {
+   template<bool Indirect, bool Resolve>
+   bool DxvkContext::commitComputeState() {
+     this->endRenderPass(false);
++    this->hwFlushDeferredWar();
+ 
+     if (!m_flags.test(DxvkContextFlag::CpComputePassActive))
+       this->beginComputePass();
+@@ -8287,6 +8308,19 @@ namespace dxvk {
+         return false;
+     }
+ 
++    // HyperWin: a pipeline that can write memory ends deferral for good, after the
++    // deferred write-after-read barrier is placed in front of it (util_hwnarrow.h).
++    if (unlikely(!m_hwWarWide && m_state.gp.flags.any(
++          DxvkGraphicsPipelineFlag::HasStorageDescriptors,
++          DxvkGraphicsPipelineFlag::HasTransformFeedback))) {
++      m_hwWarWide = true;
++
++      if (m_hwWarPending.stages) {
++        this->endCurrentPass(true);
++        this->hwFlushDeferredWar();
++      }
++    }
++
+     // End render pass if there are pending resolves
+     if (m_flags.any(DxvkContextFlag::GpDirtyRenderTargets,
+                     DxvkContextFlag::GpRenderPassNeedsFlush))
+@@ -9383,6 +9417,9 @@ namespace dxvk {
+   void DxvkContext::endCurrentCommands() {
+     endCurrentPass(true);
+ 
++    // HyperWin: a deferred write-after-read barrier never crosses into another command buffer
++    hwFlushDeferredWar();
++
+     prepareSharedImages();
+ 
+     m_sdmaAcquires.finalize(m_cmd);
+@@ -9978,6 +10015,21 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkContext::hwFlushDeferredWar() {
++    if (likely(!m_hwWarPending.stages))
++      return;
++
++    accessMemory(DxvkCmdBuffer::ExecBuffer,
++      m_hwWarPending.stages, m_hwWarPending.access,
++      m_hwWarPendingDst, 0u);
++
++    m_hwWarPending = DxvkGlobalPipelineBarrier();
++    m_hwWarPendingDst = 0u;
++
++    flushBarriers();
++  }
++
++
+   void DxvkContext::accessMemory(
+           DxvkCmdBuffer             cmdBuffer,
+           VkPipelineStageFlags2     srcStages,
+diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
+index 2d73c55..293e33b 100644
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -1378,6 +1378,11 @@ namespace dxvk {
+     DxvkGlobalPipelineBarrier m_renderPassBarrierSrc = { };
+     DxvkGlobalPipelineBarrier m_renderPassBarrierDst = { };
+ 
++    // HyperWin: deferred write-after-read barrier (util_hwnarrow.h)
++    DxvkGlobalPipelineBarrier m_hwWarPending = { };
++    VkPipelineStageFlags      m_hwWarPendingDst = 0u;
++    bool                      m_hwWarWide = false;
++
+     std::vector<DxvkDeferredClear> m_deferredClears;
+     std::array<DxvkDeferredResolve, MaxNumRenderTargets + 1u> m_deferredResolves = { };
+ 
+@@ -1997,6 +2002,8 @@ namespace dxvk {
+       const DxvkResourceAccess*       batch,
+             bool                      flushClears = true);
+ 
++    void hwFlushDeferredWar();
++
+     void accessMemory(
+             DxvkCmdBuffer             cmdBuffer,
+             VkPipelineStageFlags2     srcStages,
+diff --git a/src/util/util_hwnarrow.h b/src/util/util_hwnarrow.h
+new file mode 100644
+index 0000000..19cfb74
+--- /dev/null
++++ b/src/util/util_hwnarrow.h
+@@ -0,0 +1,39 @@
++#pragma once
++
++// HyperWin: stage narrowing for tile-based GPUs (patches/dxvk-speed.patch).
++//
++// DXVK declares every shader stage for any sampled image, and ends every render pass with
++// a write-after-read barrier towards every shader stage. On tile-based GPUs (Mali, Adreno,
++// PowerVR) a dependency from fragment work to vertex or compute work makes the next pass's
++// geometry wait until this pass has finished shading, so passes run strictly one after another.
++//
++// With narrowing on (the default on Android, setprop debug.hwd3d.narrow 0 to turn it off):
++//  - render targets and depth buffers that are not storage images declare the fragment
++//    shader as their only shader stage. A read from any other stage still gets a correct
++//    barrier: DXVK's hazard tracking emits one whenever an access uses a stage the image did
++//    not declare (DxvkContext::accessImage fallback, src = the declared stages).
++//  - the write-after-read part of the end-of-pass barrier that targets vertex, tessellation,
++//    geometry and compute shaders is deferred until a compute dispatch actually happens, or
++//    until a graphics pipeline that can write memory (storage descriptors, transform feedback)
++//    is bound. Shaders without stores cannot write, so nothing else needs it.
++
++#ifdef __ANDROID__
++#include <sys/system_properties.h>
++#endif
++
++namespace dxvk {
++
++  inline bool hwNarrowStages() {
++#ifdef __ANDROID__
++    static const bool on = [] {
++      char v[PROP_VALUE_MAX] = "";
++      __system_property_get("debug.hwd3d.narrow", v);
++      return v[0] != '0';
++    } ();
++    return on;
++#else
++    return false;
++#endif
++  }
++
++}
+diff --git a/src/dxvk/dxvk_device.h b/src/dxvk/dxvk_device.h
+index a394c83..973a8a1 100644
+--- a/src/dxvk/dxvk_device.h
++++ b/src/dxvk/dxvk_device.h
+@@ -263,6 +263,10 @@ namespace dxvk {
+       return m_submissionQueue.getLastError();
+     }
+ 
++    /** HyperWin: submissions handed over / finished so far (for D3D9 query gate). */
++    uint64_t submissionsMade() const { return m_submissionQueue.submissionsMade(); }
++    uint64_t submissionsDone() const { return m_submissionQueue.submissionsDone(); }
++
+     /**
+      * \brief Queries mapped image subresource layout
+      *
+diff --git a/src/dxvk/dxvk_queue.h b/src/dxvk/dxvk_queue.h
+index 5e05690..a27dfd0 100644
+--- a/src/dxvk/dxvk_queue.h
++++ b/src/dxvk/dxvk_queue.h
+@@ -148,6 +148,10 @@ namespace dxvk {
+      * \brief Waits for all submissions to complete
+      */
+     void waitForIdle();
++
++    /** HyperWin: submissions handed over / finished so far (for D3D9 query gate). */
++    uint64_t submissionsMade() const { return m_made.load(std::memory_order_acquire); }
++    uint64_t submissionsDone() const { return m_done.load(std::memory_order_acquire); }
+ 
+     /**
+      * \brief Locks device queue
+@@ -185,6 +189,8 @@ namespace dxvk {
+     
+     std::atomic<bool>           m_stopped = { false };
+     std::atomic<uint64_t>       m_gpuIdle = { 0ull };
++    std::atomic<uint64_t>       m_made    = { 0ull }; // HyperWin
++    std::atomic<uint64_t>       m_done    = { 0ull }; // HyperWin
+ 
+     dxvk::mutex                 m_mutex;
+     dxvk::mutex                 m_mutexQueue;
+diff --git a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
+index cfb81a5..698aff0 100644
+--- a/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/dxvk_queue.cpp
+@@ -54,3 +54,6 @@ namespace dxvk {
+     });
+ 
++    if (submitInfo.cmdList != nullptr)
++      m_made.fetch_add(1, std::memory_order_release);
++
+     DxvkSubmitEntry entry = { };
+@@ -267,6 +270,8 @@ namespace dxvk {
+       // up any thread that's currently waiting on a resource in
+       // order to reduce delays as much as possible.
+-      if (entry.submit.cmdList != nullptr)
++      if (entry.submit.cmdList != nullptr) {
+         entry.submit.cmdList->notifyObjects();
++        m_done.fetch_add(1, std::memory_order_release);
++      }
+ 
+       lock.lock();
+diff --git a/src/d3d9/d3d9_options.cpp b/src/d3d9/d3d9_options.cpp
+index bc98dc9..7615144 100644
+--- a/src/d3d9/d3d9_options.cpp
++++ b/src/d3d9/d3d9_options.cpp
+@@ -1,6 +1,9 @@
+ #include "../util/util_math.h"
+ 
+ #include "d3d9_options.h"
++#ifdef __ANDROID__
++#include <sys/system_properties.h>
++#endif
+ 
+ #include "d3d9_caps.h"
+ 
+@@ -100,7 +103,17 @@ namespace dxvk {
+     } else if (floatEmulation == "true") {
+       this->d3d9FloatEmulation = D3D9FloatEmulation::Enabled;
+     } else {
++#ifdef __ANDROID__
++      // HyperWin: skip 0*NaN=0 float emulation ALU overhead on mobile GPUs unless requested
++      // (debug.hwd3d.floatemu=1 restores DXVK's default).
++      char fe[PROP_VALUE_MAX] = "";
++      __system_property_get("debug.hwd3d.floatemu", fe);
++      this->d3d9FloatEmulation = (fe[0] == '1')
++        ? (hasMulz ? D3D9FloatEmulation::Strict : D3D9FloatEmulation::Enabled)
++        : D3D9FloatEmulation::Disabled;
++#else
+       this->d3d9FloatEmulation = hasMulz ? D3D9FloatEmulation::Strict : D3D9FloatEmulation::Enabled;
++#endif
+     }
+ 
+     Tristate useFP16 = config.getOption<Tristate>("d3d9.useFP16", Tristate::False);
+diff --git a/src/d3d9/d3d9_query.cpp b/src/d3d9/d3d9_query.cpp
+index 6d76034..646cebd 100644
+--- a/src/d3d9/d3d9_query.cpp
++++ b/src/d3d9/d3d9_query.cpp
+@@ -1,4 +1,8 @@
+ #include "d3d9_query.h"
++#ifdef __ANDROID__
++#include <cstdlib>
++#include <sys/system_properties.h>
++#endif
+ 
+ #include "d3d9_device.h"
+ 
+@@ -115,6 +119,7 @@ namespace dxvk {
+           m_parent->Begin(this);
+ 
+         m_resetCtr.fetch_add(1);
++        m_endMark.store(~uint64_t(0), std::memory_order_release);
+ 
+         m_parent->End(this);
+ 
+@@ -179,6 +184,14 @@ namespace dxvk {
+     if (m_resetCtr != 0u)
+       return S_FALSE;
+ 
++    // HyperWin: only read query results once the submission holding End() has finished.
++    // On Mali, reading early can stall behind a long draw. debug.hwd3d.qgate=0 disables.
++    if (m_queryType != D3DQUERYTYPE_EVENT && QueryGateOn()) {
++      const uint64_t mark = m_endMark.load(std::memory_order_acquire);
++      if (mark == ~uint64_t(0) || (mark != 0 && m_parent->GetDXVKDevice()->submissionsDone() < mark))
++        return S_FALSE;
++    }
++
+     if (m_queryType == D3DQUERYTYPE_EVENT) {
+       DxvkGpuEventStatus status = m_event[0]->test();
+ 
+@@ -291,10 +304,26 @@ namespace dxvk {
+       default: break;
+     }
+ 
++    // HyperWin: the command list this End() went into is the next one submitted.
++    m_endMark.store(m_parent->GetDXVKDevice()->submissionsMade() + 1, std::memory_order_release);
+     m_resetCtr.fetch_sub(1);
+   }
+ 
+ 
++  bool D3D9Query::QueryGateOn() {
++    static const bool on = []() {
++#ifdef __ANDROID__
++      char prop[PROP_VALUE_MAX] = "";
++      if (__system_property_get("debug.hwd3d.qgate", prop) > 0)
++        return prop[0] != '0';
++#endif
++      const char* v = std::getenv("HWD3D_QUERY_GATE");
++      return !(v && v[0] == '0');
++    }();
++    return on;
++  }
++
++
+   bool D3D9Query::QueryBeginnable(D3DQUERYTYPE QueryType) {
+     return QueryType == D3DQUERYTYPE_OCCLUSION
+         || QueryType == D3DQUERYTYPE_TIMESTAMPDISJOINT;
+diff --git a/src/d3d9/d3d9_query.h b/src/d3d9/d3d9_query.h
+index 154e1ee..cbf237b 100644
+--- a/src/d3d9/d3d9_query.h
++++ b/src/d3d9/d3d9_query.h
+@@ -81,9 +81,12 @@ namespace dxvk {
+     bool     m_stallFlag = false;
+ 
+     std::atomic<uint32_t> m_resetCtr = { 0u };
++    std::atomic<uint64_t> m_endMark  = { 0u }; // HyperWin: submission holding End()
+ 
+     D3D9_QUERY_DATA m_dataCache;
+ 
++    static bool QueryGateOn();
++
+     UINT64 GetTimestampQueryFrequency() const;
+ 
+   };

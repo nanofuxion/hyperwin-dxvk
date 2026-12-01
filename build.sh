@@ -2,9 +2,12 @@
 # Builds an Android arm64 HwD3D DXVK zip (ABI 1) for HyperWin.
 #
 # Modes:
-#   ./build.sh upstream <tag> [repo-url]  Clone an upstream DXVK 2.1+ tag, apply patches/dxvk-android.patch, and build.
-#   ./build.sh sarek <tag> [repo-url]     Clone a DXVK-Sarek tag, apply overlays/sarek + patches/sarek-android.patch, and build.
+#   ./build.sh upstream <tag> [repo-url]  Clone an upstream DXVK 2.1+ tag and apply the Android, export, Mali, wait, and speed patches. See README.md.
+#   ./build.sh sarek <tag> [repo-url]     Clone a DXVK-Sarek tag, apply overlays/sarek and the Sarek patches. See README.md.
 #   ./build.sh [name]                     Build a DXVK source tree checked out directly in this directory.
+#
+# Speed patches are applied by default after the Android patch: patches/dxvk-speed.patch (upstream)
+# and patches/sarek-speed.patch (Sarek). Set DXVK_NO_SPEED=1 to build without them.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 
@@ -50,7 +53,23 @@ apply_patch() {
   local src=$1 patchfile=$2
   git -C "$src" apply "$patchfile" 2>/dev/null \
     || git -C "$src" apply --ignore-whitespace "$patchfile" 2>/dev/null \
-    || (cd "$src" && patch -p1 --forward --batch --fuzz=3 < "$patchfile")
+    || (cd "$src" && patch -p1 --forward --batch --fuzz=3 < "$patchfile") \
+    || { echo "PATCH FAILED: $(basename "$patchfile") does not fit this version. See README.md." >&2; return 1; }
+  find "$src" -name '*.orig' -delete
+  if [ -n "$(find "$src" -name '*.rej' -print -quit)" ]; then
+    echo "PATCH FAILED: $(basename "$patchfile") left .rej files in $src. See README.md." >&2
+    return 1
+  fi
+}
+
+# Speed patches (on unless DXVK_NO_SPEED=1). A patch that does not apply stops the build:
+# a silently missing speed patch would make the zip look faster than it is in name only.
+apply_speed() {
+  local src=$1 patchfile=$2
+  [ "${DXVK_NO_SPEED:-0}" = "1" ] && { echo "Speed patch skipped (DXVK_NO_SPEED=1)"; return 0; }
+  [ -f "$patchfile" ] || { echo "Missing speed patch $patchfile" >&2; return 1; }
+  apply_patch "$src" "$patchfile"
+  echo "Applied $(basename "$patchfile")"
 }
 
 MODE=${1:-}
@@ -68,10 +87,22 @@ if [ "$MODE" = "upstream" ]; then
   if [ ! -f "$SRC/.hyperwin-patched" ]; then
     rm -rf "$SRC"
     git clone --branch "$TAG" --depth 1 --recurse-submodules --shallow-submodules "$URL" "$SRC"
-    apply_patch "$SRC" "$HERE/patches/dxvk-android.patch"
+    # A version whose Android patch needed porting has its own file (README.md).
+    ANDROID_PATCH="$HERE/patches/dxvk-android-$SAFE.patch"
+    [ -f "$ANDROID_PATCH" ] || ANDROID_PATCH="$HERE/patches/dxvk-android.patch"
+    echo "Android patch: $(basename "$ANDROID_PATCH")"
+    apply_patch "$SRC" "$ANDROID_PATCH"
+    apply_patch "$SRC" "$HERE/patches/dxvk-hyperwin-exports.patch"
+    apply_patch "$SRC" "$HERE/patches/dxvk-mali-compat.patch"
+    apply_patch "$SRC" "$HERE/patches/dxvk-wait-fix.patch"
+    apply_speed "$SRC" "$HERE/patches/dxvk-speed.patch"
     touch "$SRC/.hyperwin-patched"
   fi
   MESON_OPTS=(-Dnative_sdl2=disabled -Dnative_sdl3=disabled -Dnative_glfw=disabled)
+  # DXVK 3.2 added XCB and Wayland WSIs ("auto" means on): off for Android, where the options exist.
+  for opt in native_xcb native_wayland; do
+    grep -qs "option('$opt'" "$SRC/meson_options.txt" "$SRC/meson.options" && MESON_OPTS+=("-D$opt=disabled")
+  done
 elif [ "$MODE" = "sarek" ]; then
   TAG=${2:?usage: ./build.sh sarek <tag> [repo-url]}
   URL=${3:-https://github.com/pythonlover02/DXVK-Sarek.git}
@@ -86,6 +117,8 @@ elif [ "$MODE" = "sarek" ]; then
     git clone --branch "$TAG" --depth 1 --recurse-submodules --shallow-submodules "$URL" "$SRC"
     cp -a "$HERE/overlays/sarek/." "$SRC/"
     apply_patch "$SRC" "$HERE/patches/sarek-android.patch"
+    apply_speed "$SRC" "$HERE/patches/sarek-speed.patch"
+    apply_patch "$SRC" "$HERE/patches/sarek-cached-readback.patch"
     touch "$SRC/.hyperwin-patched"
   fi
   if [ -n "${DXVK_LIB_SUFFIX:-}" ]; then

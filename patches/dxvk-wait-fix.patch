@@ -1,0 +1,11 @@
+--- a/src/dxvk/dxvk_queue.h
++++ b/src/dxvk/dxvk_queue.h
+@@ -140,3 +140,7 @@
+       std::unique_lock<dxvk::mutex> lock(m_mutex);
+-      m_finishCond.wait(lock, pred);
++      // HyperWin: re-check every millisecond. A resource can become idle without a wake-up
++      // reaching this wait (seen on DXVK 3.2: Borderlands' LockRect slept until a signal hit
++      // the thread, about 4 s per frame). The predicate is cheap, so polling costs nothing.
++      while (!pred())
++        m_finishCond.wait_for(lock, std::chrono::milliseconds(1));
+     }

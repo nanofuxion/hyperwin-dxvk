@@ -1,0 +1,50 @@
+diff --git a/src/dxvk/dxvk_device.cpp b/src/dxvk/dxvk_device.cpp
+index 0221825..a0f4b36 100644
+--- a/src/dxvk/dxvk_device.cpp
++++ b/src/dxvk/dxvk_device.cpp
+@@ -1,2 +1,6 @@
+ #include "dxvk_device.h"
++#ifdef __ANDROID__
++#include <cstdlib>
++#include <sys/system_properties.h>
++#endif
+ #include "dxvk_instance.h"
+@@ -880,2 +884,38 @@ namespace dxvk {
+ 
++#ifdef __ANDROID__
++    // HyperWin: Arm's own shader compiler (libGLES_mali.so) fails on some SPIR-V made by DXVK 3.x's
++    // shader compiler. Seen with Borderlands (D3D9): SIGSEGV in spir2lir::SPIR2LIR::on_AccessChain, and
++    // an abort in the Valhall back end ("CannotYetSelect"). Until the exact construct is known, Arm
++    // devices skip 16-bit arithmetic and the float-control execution modes, the two feature groups most
++    // likely to reach those paths. For tests: setprop debug.hwd3d.arm16 1 and debug.hwd3d.armfloatctl 1
++    // restore DXVK's own choice; setprop debug.hwd3d.shaderdump <dir> dumps every shader there.
++    { auto prop = [] (const char* name, char* v) { v[0] = '\0'; __system_property_get(name, v); return v; };
++      char v[PROP_VALUE_MAX];
++
++      if (prop("debug.hwd3d.shaderdump", v)[0] && !std::getenv("DXVK_SHADER_DUMP_PATH"))
++        setenv("DXVK_SHADER_DUMP_PATH", v, 0);
++
++      if (m_properties.core.properties.vendorID == 0x13b5u /* Arm */) {
++        if (prop("debug.hwd3d.arm16", v)[0] != '1')
++          m_shaderOptions.flags.clr(DxvkShaderCompileFlag::Supports16BitArithmetic);
++
++        if (prop("debug.hwd3d.armfloatctl", v)[0] != '1') {
++          m_shaderOptions.spirv.clr(
++            DxvkShaderSpirvFlag::SupportsSzInfNanPreserve16, DxvkShaderSpirvFlag::SupportsSzInfNanPreserve32,
++            DxvkShaderSpirvFlag::SupportsSzInfNanPreserve64, DxvkShaderSpirvFlag::SupportsRte16,
++            DxvkShaderSpirvFlag::SupportsRte32, DxvkShaderSpirvFlag::SupportsRte64,
++            DxvkShaderSpirvFlag::SupportsRtz16, DxvkShaderSpirvFlag::SupportsRtz32,
++            DxvkShaderSpirvFlag::SupportsRtz64, DxvkShaderSpirvFlag::SupportsDenormFlush16,
++            DxvkShaderSpirvFlag::SupportsDenormFlush32, DxvkShaderSpirvFlag::SupportsDenormFlush64,
++            DxvkShaderSpirvFlag::SupportsDenormPreserve16, DxvkShaderSpirvFlag::SupportsDenormPreserve32,
++            DxvkShaderSpirvFlag::SupportsDenormPreserve64, DxvkShaderSpirvFlag::SupportsFloatControls2);
++        }
++
++        Logger::info(str::format("HyperWin: Arm shader compiler workarounds: 16-bit ",
++          m_shaderOptions.flags.test(DxvkShaderCompileFlag::Supports16BitArithmetic) ? "on" : "off",
++          ", float controls ", m_shaderOptions.spirv.test(DxvkShaderSpirvFlag::SupportsRte32) ? "kept" : "off"));
++      }
++    }
++#endif
++
+     // Set up resource indexing flags

@@ -1,0 +1,209 @@
+--- a/src/d3d11/d3d11_buffer.cpp
++++ b/src/d3d11/d3d11_buffer.cpp
+@@ -71,6 +71,11 @@
+ 
+     // Create the buffer and set the entire buffer slice as mapped,
+     // so that we only have to update it when invalidating th buffer
++    if (pDesc->Usage == D3D11_USAGE_STAGING && pDesc->CPUAccessFlags == D3D11_CPU_ACCESS_READ) {
++      info.stages |= VK_PIPELINE_STAGE_HOST_BIT;
++      info.access |= VK_ACCESS_HOST_READ_BIT;
++    }
++
+     m_buffer = m_parent->GetDXVKDevice()->createBuffer(info, GetMemoryFlags());
+     m_mapped = m_buffer->getSliceHandle();
+ 
+@@ -259,6 +264,10 @@
+                   |  VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+     }
+ 
++    // Read-back buffers: cached memory, kept in step by hand in Map.
++    if (m_desc.Usage == D3D11_USAGE_STAGING && m_desc.CPUAccessFlags == D3D11_CPU_ACCESS_READ)
++      memoryFlags &= ~VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++
+     return memoryFlags;
+   }
+ 
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -288,12 +288,26 @@
+     pResource->GetType(&resourceDim);
+ 
+     if (likely(resourceDim == D3D11_RESOURCE_DIMENSION_BUFFER)) {
+-      return MapBuffer(
+-        static_cast<D3D11Buffer*>(pResource),
+-        MapType, MapFlags, pMappedResource);
++      auto buffer = static_cast<D3D11Buffer*>(pResource);
++      HRESULT hr = MapBuffer(buffer, MapType, MapFlags, pMappedResource);
++
++      if (MapType == D3D11_MAP_READ && SUCCEEDED(hr) && buffer->Desc()->Usage == D3D11_USAGE_STAGING
++       && buffer->Desc()->CPUAccessFlags == D3D11_CPU_ACCESS_READ)
++        hwCpuCacheFlush(pMappedResource->pData, buffer->Desc()->ByteWidth);
++
++      return hr;
+     } else {
+-      return MapImage(GetCommonTexture(pResource),
+-        Subresource, MapType, MapFlags, pMappedResource);
++      auto texture = GetCommonTexture(pResource);
++      HRESULT hr = MapImage(texture, Subresource, MapType, MapFlags, pMappedResource);
++
++      if (MapType == D3D11_MAP_READ && hr == S_OK && pMappedResource
++       && texture->Desc()->Usage == D3D11_USAGE_STAGING
++       && texture->Desc()->CPUAccessFlags == D3D11_CPU_ACCESS_READ) {
++        uint32_t depth = texture->MipLevelExtent(Subresource % texture->Desc()->MipLevels).depth;
++        hwCpuCacheFlush(pMappedResource->pData, size_t(pMappedResource->DepthPitch) * depth);
++      }
++
++      return hr;
+     }
+   }
+ 
+--- a/src/d3d11/d3d11_initializer.cpp
++++ b/src/d3d11/d3d11_initializer.cpp
+@@ -111,6 +111,8 @@
+         bufferSlice.mapPtr(0), 0,
+         bufferSlice.length());
+     }
++
++    hwCpuCacheFlush(bufferSlice.mapPtr(0), pBuffer->Desc()->ByteWidth);
+   }
+ 
+ 
+@@ -171,6 +173,7 @@
+             util::packImageData(pTexture->GetMappedBuffer(id)->mapPtr(0),
+               pInitialData[id].pSysMem, pInitialData[id].SysMemPitch, pInitialData[id].SysMemSlicePitch,
+               0, 0, pTexture->GetVkImageType(), mipLevelExtent, 1, formatInfo, formatInfo->aspectMask);
++            hwCpuCacheFlush(pTexture->GetMappedBuffer(id)->mapPtr(0), pTexture->GetMappedBuffer(id)->info().size);
+           }
+         }
+       }
+@@ -195,6 +198,7 @@
+         for (uint32_t i = 0; i < pTexture->CountSubresources(); i++) {
+           auto buffer = pTexture->GetMappedBuffer(i);
+           std::memset(buffer->mapPtr(0), 0, buffer->info().size);
++          hwCpuCacheFlush(buffer->mapPtr(0), buffer->info().size);
+         }
+       }
+     }
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -684,7 +684,16 @@
+ 
+     if (m_desc.Usage == D3D11_USAGE_STAGING || useCached)
+       memType |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++
++    // Read-back buffers: cached memory, kept in step by hand in Map.
++    if (m_desc.Usage == D3D11_USAGE_STAGING && m_desc.CPUAccessFlags == D3D11_CPU_ACCESS_READ)
++      memType &= ~VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+ 
++    if (!(memType & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
++      info.stages |= VK_PIPELINE_STAGE_HOST_BIT;
++      info.access |= VK_ACCESS_HOST_READ_BIT;
++    }
++
+     MappedBuffer result;
+     result.buffer = m_device->GetDXVKDevice()->createBuffer(info, memType);
+     result.slice = result.buffer->getSliceHandle();
+--- a/src/d3d11/d3d11_texture.h
++++ b/src/d3d11/d3d11_texture.h
+@@ -10,6 +10,15 @@
+ #include "d3d11_resource.h"
+ 
+ namespace dxvk {
++
++  // Writes back and drops the CPU cache lines of a mapped range (non-coherent read-back memory).
++  inline void hwCpuCacheFlush(const void* p, size_t n) {
++#ifdef __aarch64__
++    for (uintptr_t a = uintptr_t(p) & ~uintptr_t(63); a < uintptr_t(p) + n; a += 64)
++      __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
++    __asm__ volatile("dsb sy" ::: "memory");
++#endif
++  }
+   
+   class D3D11Device;
+   class D3D11GDISurface;
+--- a/src/d3d9/d3d9_common_texture.cpp
++++ b/src/d3d9/d3d9_common_texture.cpp
+@@ -214,6 +214,13 @@
+                                   | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                                   | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+ 
++    // Cached memory, kept in step by hand around Lock and Unlock.
++    if (IsHwReadback()) {
++      memType &= ~VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++      info.stages |= VK_PIPELINE_STAGE_HOST_BIT;
++      info.access |= VK_ACCESS_HOST_READ_BIT;
++    }
++
+     m_buffers[Subresource] = m_device->GetDXVKDevice()->createBuffer(info, memType);
+     m_mappedSlices[Subresource] = m_buffers[Subresource]->getSliceHandle();
+ 
+--- a/src/d3d9/d3d9_common_texture.h
++++ b/src/d3d9/d3d9_common_texture.h
+@@ -10,6 +10,15 @@
+ 
+ namespace dxvk {
+ 
++  // Writes back and drops the CPU cache lines of a mapped range (non-coherent read-back memory).
++  inline void hwCpuCacheFlush9(const void* p, size_t n) {
++#ifdef __aarch64__
++    for (uintptr_t a = uintptr_t(p) & ~uintptr_t(63); a < uintptr_t(p) + n; a += 64)
++      __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
++    __asm__ volatile("dsb sy" ::: "memory");
++#endif
++  }
++
+   class D3D9DeviceEx;
+ 
+   /**
+@@ -251,6 +260,14 @@
+     }
+ 
+     /**
++     * \brief Read-back surface
++     * \returns Whether this is a system-memory plain surface on cached, non-coherent memory
++     */
++    bool IsHwReadback() const {
++      return m_desc.Pool == D3DPOOL_SYSTEMMEM && m_type == D3DRTYPE_SURFACE;
++    }
++
++    /**
+      * \brief Managed
+      * \returns Whether a resource is managed (pool) or not
+      */
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -4779,6 +4779,10 @@
+     uint8_t* data = reinterpret_cast<uint8_t*>(physSlice.mapPtr);
+     data += offset;
+     pLockedBox->pBits = data;
++
++    if (pResource->IsHwReadback())
++      hwCpuCacheFlush9(physSlice.mapPtr, physSlice.length);
++
+     return D3D_OK;
+   }
+ 
+@@ -4797,6 +4801,11 @@
+ 
+     pResource->SetLocked(Subresource, false);
+ 
++    if (pResource->IsHwReadback()) {
++      DxvkBufferSliceHandle slice = pResource->GetMappedSlice(Subresource);
++      hwCpuCacheFlush9(slice.mapPtr, slice.length);
++    }
++
+     // Flush image contents from staging if we aren't read only
+     // and we aren't deferring for managed.
+     const D3DBOX& box = pResource->GetDirtyBox(Face);
+--- a/src/d3d9/d3d9_initializer.cpp
++++ b/src/d3d9/d3d9_initializer.cpp
+@@ -141,6 +141,9 @@
+             mapSlice.mapPtr, 0,
+             mapSlice.length);
+         }
++
++        if (pTexture->IsHwReadback())
++          hwCpuCacheFlush9(mapSlice.mapPtr, mapSlice.length);
+       }
+     }
+   }

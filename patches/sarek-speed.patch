@@ -1,0 +1,439 @@
+diff -ruN -x .git -x subprojects -x *.orig -x *.rej -x .hyperwin-patched sarek-clean/src/d3d9/d3d9_device.cpp src-sarek-v1.14.1/src/d3d9/d3d9_device.cpp
+--- sarek-clean/src/d3d9/d3d9_device.cpp	2026-11-27 13:44:20
++++ src-sarek-v1.14.1/src/d3d9/d3d9_device.cpp	2026-11-27 02:32:04
+@@ -2173,8 +2173,10 @@
+         case D3DRS_CLIPPLANEENABLE: {
+           const bool clipPlaneEnabled = IsClipPlaneEnabled();
+ 
+-          if (clipPlaneEnabled != oldClipPlaneEnabled)
++          if (clipPlaneEnabled != oldClipPlaneEnabled) {
+             m_flags.set(D3D9DeviceFlag::DirtyFFVertexShader);
++            UpdateClipPlanesOff();
++          }
+ 
+           m_flags.set(D3D9DeviceFlag::DirtyClipPlanes);
+           break;
+@@ -5868,6 +5870,13 @@
+   }
+ 
+ 
++  void D3D9DeviceEx::UpdateClipPlanesOff() {
++    EmitCs([cOff = uint32_t(!IsClipPlaneEnabled())](DxvkContext* ctx) {
++      ctx->setSpecConstant(VK_PIPELINE_BIND_POINT_GRAPHICS, D3D9SpecConstantId::ClipPlanesOff, cOff);
++    });
++  }
++
++
+   template <bool Points>
+   void D3D9DeviceEx::UpdatePointMode() {
+     if constexpr (!Points) {
+@@ -7642,6 +7651,7 @@
+ 
+     rs[D3DRS_CLIPPLANEENABLE] = 0;
+     m_flags.set(D3D9DeviceFlag::DirtyClipPlanes);
++    UpdateClipPlanesOff();
+ 
+     rs[D3DRS_POINTSPRITEENABLE]          = FALSE;
+     rs[D3DRS_POINTSCALEENABLE]           = FALSE;
+diff -ruN -x .git -x subprojects -x *.orig -x *.rej -x .hyperwin-patched sarek-clean/src/d3d9/d3d9_device.h src-sarek-v1.14.1/src/d3d9/d3d9_device.h
+--- sarek-clean/src/d3d9/d3d9_device.h	2026-11-27 13:44:20
++++ src-sarek-v1.14.1/src/d3d9/d3d9_device.h	2026-11-27 02:32:04
+@@ -809,6 +809,8 @@
+       return m_state.renderStates[D3DRS_ZENABLE] && m_state.depthStencil != nullptr;
+     }
+ 
++    void UpdateClipPlanesOff();
++
+     inline bool IsClipPlaneEnabled() {
+       return m_state.renderStates[D3DRS_CLIPPLANEENABLE] != 0;
+     }
+diff -ruN -x .git -x subprojects -x *.orig -x *.rej -x .hyperwin-patched sarek-clean/src/d3d9/d3d9_spec_constants.h src-sarek-v1.14.1/src/d3d9/d3d9_spec_constants.h
+--- sarek-clean/src/d3d9/d3d9_spec_constants.h	2026-11-27 13:44:15
++++ src-sarek-v1.14.1/src/d3d9/d3d9_spec_constants.h	2026-11-27 02:32:04
+@@ -19,6 +19,11 @@
+     Fetch4            = 9,
+ 
+     SamplerDepthMode  = 10,
++
++    // HyperWin: 1 while no user clip plane is enabled (D3DRS_CLIPPLANEENABLE == 0). MaliVK, which emulates clip
++    // distances with a discard in the fragment shader, reads it as SpecId 1236 (getSpecId(11)) and drops the discard,
++    // so the chip keeps its hidden-surface removal. 0, the default, clips as before.
++    ClipPlanesOff     = 11,
+   };
+ 
+ }
+\ No newline at end of file
+diff -ruN -x .git -x subprojects -x *.orig -x *.rej -x .hyperwin-patched sarek-clean/src/dxvk/dxvk_context.cpp src-sarek-v1.14.1/src/dxvk/dxvk_context.cpp
+--- sarek-clean/src/dxvk/dxvk_context.cpp	2026-11-27 13:44:15
++++ src-sarek-v1.14.1/src/dxvk/dxvk_context.cpp	2026-11-27 09:08:59
+@@ -3,10 +3,38 @@
+ #include <utility>
+ 
+ #include "dxvk_device.h"
++#ifdef __ANDROID__
++#include <android/log.h>
++#include <dlfcn.h>
++#include <sys/system_properties.h>
++#include <time.h>
++#include <algorithm>
++#include <unordered_map>
++#endif
+ #include "dxvk_context.h"
+ 
+ namespace dxvk {
+ 
++  // HyperWin: a render target written by a pass is mostly read next by fragment work (the next pass's attachments,
++  // a sampled texture in a pixel shader) or by transfers. Making the barriers after the pass wait for vertex and
++  // compute too turns every pass end into a fragment-to-vertex dependency, which on a tile-based GPU stops the next
++  // pass's geometry work from overlapping this pass's shading. So those stages are left out for an image no
++  // vertex, tessellation, geometry or compute shader has ever had bound (DxvkImage::hwWideRead). The first such
++  // binding ends the render pass and issues a barrier from all earlier work to those stages (hwWideReadBarrier)
++  // before the draw or dispatch, and from then on the image gets the full stage mask, so no read is missed.
++  static constexpr VkPipelineStageFlags HwNonFragmentStages =
++      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT
++    | VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT
++    | VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT
++    | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT
++    | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
++
++  static VkPipelineStageFlags hwNarrowStages(const DxvkImage& image, VkPipelineStageFlags stages) {
++    if (image.hwWideRead() || !(stages & ~HwNonFragmentStages))
++      return stages;
++    return stages & ~HwNonFragmentStages;
++  }
++
+   DxvkContext::DxvkContext(const Rc<DxvkDevice>& device)
+   : m_device      (device),
+     m_common      (&device->m_objects),
+@@ -3884,6 +3912,86 @@
+   }
+ 
+ 
++#ifdef __ANDROID__
++  // HyperWin: with debug.hwd3d.dxvkstats=1, which callers end render passes: every 2 s the top ones are logged as
++  // offsets into this library (logcat tag dxvk-spill), for llvm-addr2line on the unstripped build.
++  void DxvkContext::hwSpillNote(void* a, void* b) {
++    static int on = -1;
++    if (on < 0) { char v[PROP_VALUE_MAX] = ""; __system_property_get("debug.hwd3d.dxvkstats", v); on = v[0] == '1'; }
++    if (!on) return;
++    static std::unordered_map<uint64_t, uint32_t> seen;
++    static double t0 = 0;
++    static uintptr_t base = 0;
++    if (!base) { Dl_info di{}; if (dladdr(reinterpret_cast<void*>(&DxvkContext::hwSpillNoteBase), &di)) base = uintptr_t(di.dli_fbase); }
++    uint64_t key = (uint64_t(uintptr_t(a) - base) << 32) | uint32_t(uintptr_t(b) - base);
++    seen[key]++;
++    timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
++    double now = ts.tv_sec + ts.tv_nsec * 1e-9;
++    if (!t0) t0 = now;
++    if (now - t0 < 2.0) return;
++    std::vector<std::pair<uint32_t, uint64_t>> v;
++    for (auto& e : seen) v.push_back({e.second, e.first});
++    std::sort(v.rbegin(), v.rend());
++    std::string out;
++    for (size_t i = 0; i < v.size() && i < 8; i++) {
++      char buf[64]; snprintf(buf, sizeof buf, " %u@%x<%x", v[i].first, uint32_t(v[i].second >> 32), uint32_t(v[i].second));
++      out += buf;
++    }
++    __android_log_print(ANDROID_LOG_INFO, "dxvk-spill", "%.1f s:%s", now - t0, out.c_str());
++    seen.clear(); t0 = now;
++  }
++  void DxvkContext::hwSpillNoteBase() { }
++#endif
++
++  bool DxvkContext::hwWideReads(const DxvkPipelineLayout* layout) {
++    bool first = false;
++
++    for (uint32_t i = 0; i < layout->bindingCount(); i++) {
++      const DxvkDescriptorSlot binding = layout->binding(i);
++
++      if (!(binding.stages & ~VK_SHADER_STAGE_FRAGMENT_BIT))
++        continue;
++
++      switch (binding.type) {
++        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
++        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
++        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
++        case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
++          const Rc<DxvkImageView>& view = m_rc[binding.slot].imageView;
++
++          if (view == nullptr)
++            break;
++
++          DxvkImage* image = view->image().ptr();
++
++          if ((image->info().usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
++           && !image->hwWideRead()) {
++            image->setHwWideRead();
++            first = true;
++          }
++        } break;
++
++        default:
++          break;
++      }
++    }
++
++    return first;
++  }
++
++  void DxvkContext::hwWideReadBarrier() {
++    m_execBarriers.recordCommands(m_cmd);
++
++    VkMemoryBarrier barrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
++    barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
++                          | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
++    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
++
++    m_cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer,
++      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, m_device->getShaderPipelineStages(),
++      0, 1, &barrier, 0, nullptr, 0, nullptr);
++  }
++
+   void DxvkContext::spillRenderPass(bool suspend) {
+     // Meta operations bind their own pipelines straight onto the command
+     // list without going through updateGraphicsPipelineState, which would
+@@ -3899,6 +4007,9 @@
+ 
+     if (m_flags.test(DxvkContextFlag::GpRenderPassBound)) {
+       m_flags.clr(DxvkContextFlag::GpRenderPassBound);
++#ifdef __ANDROID__
++      hwSpillNote(__builtin_return_address(0), __builtin_return_address(1));
++#endif
+ 
+       this->pauseTransformFeedback();
+ 
+@@ -4002,9 +4113,18 @@
+       }
+     }
+ 
++    // HyperWin: fragment-side and transfer stages only, unless an attachment is read outside the fragment shader.
++    bool wide = renderTargets.depth.view != nullptr && renderTargets.depth.view->image()->hwWideRead();
++
++    for (uint32_t i = 0; i < MaxNumRenderTargets && !wide; i++)
++      wide = renderTargets.color[i].view != nullptr && renderTargets.color[i].view->image()->hwWideRead();
++
+     renderPassOps.barrier.srcStages = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+     renderPassOps.barrier.srcAccess = access;
+-    renderPassOps.barrier.dstStages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++    renderPassOps.barrier.dstStages = wide ? VkPipelineStageFlags(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)
++      : VkPipelineStageFlags(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
++                           | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
++                           | VK_PIPELINE_STAGE_TRANSFER_BIT);
+     renderPassOps.barrier.dstAccess = access;
+   }
+ 
+@@ -4523,7 +4643,7 @@
+         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+         attachment.view->imageInfo().layout,
+-        attachment.view->imageInfo().stages,
++        hwNarrowStages(*attachment.view->image(), attachment.view->imageInfo().stages),
+         attachment.view->imageInfo().access);
+ 
+       m_cmd->trackResource<DxvkAccess::Write>(attachment.view->image());
+@@ -4544,7 +4664,7 @@
+         oldLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+           ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0,
+         attachment.view->imageInfo().layout,
+-        attachment.view->imageInfo().stages,
++        hwNarrowStages(*attachment.view->image(), attachment.view->imageInfo().stages),
+         attachment.view->imageInfo().access);
+ 
+       m_cmd->trackResource<DxvkAccess::Write>(attachment.view->image());
+@@ -4837,11 +4957,17 @@
+   bool DxvkContext::commitComputeState() {
+     this->spillRenderPass(false);
+ 
++    const bool hwCheck = m_flags.any(DxvkContextFlag::CpDirtyPipeline,
++      DxvkContextFlag::CpDirtyResources, DxvkContextFlag::CpDirtyDescriptorBinding);
++
+     if (m_flags.test(DxvkContextFlag::CpDirtyPipeline)) {
+       if (unlikely(!this->updateComputePipeline()))
+         return false;
+     }
+ 
++    if (hwCheck && m_state.cp.pipeline != nullptr && this->hwWideReads(m_state.cp.pipeline->layout()))
++      this->hwWideReadBarrier();
++
+     if (m_flags.any(
+           DxvkContextFlag::CpDirtyResources,
+           DxvkContextFlag::CpDirtyDescriptorBinding))
+@@ -4861,9 +4987,23 @@
+ 
+   template<bool Indexed, bool Indirect>
+   bool DxvkContext::commitGraphicsState() {
++    const bool hwCheck = m_flags.any(DxvkContextFlag::GpDirtyPipeline,
++      DxvkContextFlag::GpDirtyResources, DxvkContextFlag::GpDirtyDescriptorBinding);
++
+     if (m_flags.test(DxvkContextFlag::GpDirtyPipeline)) {
+       if (unlikely(!this->updateGraphicsPipeline()))
+         return false;
++    }
++
++    if (hwCheck && m_state.gp.pipeline != nullptr && this->hwWideReads(m_state.gp.pipeline->layout())) {
++      // The first read of a render target outside the fragment shader: end the pass, wait for everything before.
++      this->spillRenderPass(false);
++      this->hwWideReadBarrier();
++
++      if (m_flags.test(DxvkContextFlag::GpDirtyPipeline)) {
++        if (unlikely(!this->updateGraphicsPipeline()))
++          return false;
++      }
+     }
+ 
+     if (m_state.gp.flags.any(DxvkGraphicsPipelineFlag::HasStorageDescriptors,
+diff -ruN -x .git -x subprojects -x *.orig -x *.rej -x .hyperwin-patched sarek-clean/src/dxvk/dxvk_context.h src-sarek-v1.14.1/src/dxvk/dxvk_context.h
+--- sarek-clean/src/dxvk/dxvk_context.h	2026-11-27 13:44:15
++++ src-sarek-v1.14.1/src/dxvk/dxvk_context.h	2026-11-27 09:08:28
+@@ -1209,6 +1209,14 @@
+     void startRenderPass();
+     void spillRenderPass(bool suspend);
+ 
++    // HyperWin: render-target images read outside the fragment shader (DxvkImage::hwWideRead)
++    bool hwWideReads(const DxvkPipelineLayout* layout);
++    void hwWideReadBarrier();
++#ifdef __ANDROID__
++    void hwSpillNote(void* a, void* b);
++    static void hwSpillNoteBase();
++#endif
++
+     void renderPassBindFramebuffer(
+       const DxvkFramebufferInfo&  framebufferInfo,
+       const DxvkRenderPassOps&    ops,
+diff -ruN -x .git -x subprojects -x *.orig -x *.rej -x .hyperwin-patched sarek-clean/src/dxvk/dxvk_device.cpp src-sarek-v1.14.1/src/dxvk/dxvk_device.cpp
+--- sarek-clean/src/dxvk/dxvk_device.cpp	2026-11-27 13:44:15
++++ src-sarek-v1.14.1/src/dxvk/dxvk_device.cpp	2026-11-27 04:29:59
+@@ -1,4 +1,9 @@
+ #include "dxvk_device.h"
++#ifdef __ANDROID__
++#include <android/log.h>
++#include <sys/system_properties.h>
++#include <time.h>
++#endif
+ #include "dxvk_instance.h"
+ 
+ namespace dxvk {
+@@ -233,6 +238,25 @@
+     std::lock_guard<sync::Spinlock> statLock(m_statLock);
+     m_statCounters.merge(commandList->statCounters());
+     m_statCounters.addCtr(DxvkStatCounter::QueueSubmitCount, 1);
++#ifdef __ANDROID__
++    // HyperWin: debug.hwd3d.dxvkstats=1 logs this device's counters every 2 s (logcat tag dxvk-stats).
++    static int on = -1;
++    if (on < 0) { char v[PROP_VALUE_MAX] = ""; __system_property_get("debug.hwd3d.dxvkstats", v); on = v[0] == '1'; }
++    if (on) {
++      timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
++      double now = ts.tv_sec + ts.tv_nsec * 1e-9;
++      if (!m_statT) { m_statT = now; m_statLast = m_statCounters; }
++      if (now - m_statT >= 2.0) {
++        DxvkStatCounters d = m_statCounters.diff(m_statLast);
++        double t = now - m_statT;
++        __android_log_print(ANDROID_LOG_INFO, "dxvk-stats", "%p per second: %.0f submits, %.0f draws, %.0f dispatches, %.0f render passes, %.0f barriers, %.0f GPU syncs, %.0f CS syncs",
++          static_cast<void*>(this), d.getCtr(DxvkStatCounter::QueueSubmitCount) / t, d.getCtr(DxvkStatCounter::CmdDrawCalls) / t,
++          d.getCtr(DxvkStatCounter::CmdDispatchCalls) / t, d.getCtr(DxvkStatCounter::CmdRenderPassCount) / t,
++          d.getCtr(DxvkStatCounter::CmdBarrierCount) / t, d.getCtr(DxvkStatCounter::GpuSyncCount) / t, d.getCtr(DxvkStatCounter::CsSyncCount) / t);
++        m_statT = now; m_statLast = m_statCounters;
++      }
++    }
++#endif
+   }
+ 
+ 
+diff -ruN -x .git -x subprojects -x *.orig -x *.rej -x .hyperwin-patched sarek-clean/src/dxvk/dxvk_device.h src-sarek-v1.14.1/src/dxvk/dxvk_device.h
+--- sarek-clean/src/dxvk/dxvk_device.h	2026-11-27 13:44:20
++++ src-sarek-v1.14.1/src/dxvk/dxvk_device.h	2026-11-27 04:29:59
+@@ -508,6 +508,8 @@
+ 
+     sync::Spinlock              m_statLock;
+     DxvkStatCounters            m_statCounters;
++    DxvkStatCounters            m_statLast;    // HyperWin: debug.hwd3d.dxvkstats
++    double                      m_statT = 0;
+ 
+     DxvkDeviceQueueSet          m_queues;
+ 
+diff -ruN -x .git -x subprojects -x *.orig -x *.rej -x .hyperwin-patched sarek-clean/src/dxvk/dxvk_graphics.cpp src-sarek-v1.14.1/src/dxvk/dxvk_graphics.cpp
+--- sarek-clean/src/dxvk/dxvk_graphics.cpp	2026-11-27 13:44:15
++++ src-sarek-v1.14.1/src/dxvk/dxvk_graphics.cpp	2026-11-27 03:26:55
+@@ -101,7 +101,7 @@
+       return VK_NULL_HANDLE;
+     }
+ 
+-    VkPipeline fallback = this->findFallback(renderPass);
++    VkPipeline fallback = this->findFallback(state, renderPass);
+ 
+     if (fallback != VK_NULL_HANDLE && m_pipeMgr->m_dyasync != nullptr) {
+       size_t h    = computeInstanceHash(state, renderPass);
+@@ -318,7 +318,7 @@
+     }
+ 
+     if (pipeline != VK_NULL_HANDLE) {
+-      uintptr_t key = computeFallbackKey(renderPass);
++      uintptr_t key = computeFallbackKey(state, renderPass);
+       size_t base = size_t(key) & FallbackMapMask;
+ 
+       for (uint32_t i = 0; i < FallbackProbeMax; i++) {
+@@ -366,8 +366,14 @@
+ 
+ 
+   uintptr_t DxvkGraphicsPipeline::computeFallbackKey(
++    const DxvkGraphicsPipelineStateInfo& state,
+     const DxvkRenderPass*                renderPass) {
+-    uintptr_t key = reinterpret_cast<uintptr_t>(renderPass);
++    // HyperWin: the last spec constant is D3D9's ClipPlanesOff (1 = no user clip plane). A pipeline built with it
++    // set skips the clip test, so it must never stand in for a draw that has a clip plane on, or that draw is not
++    // clipped until its own pipeline is ready. It goes into the key: each value has its own fallback. Render pass
++    // pointers are aligned, so bit 0 is free. Nothing else sets that constant, so other pipelines keep their keys.
++    uintptr_t key = reinterpret_cast<uintptr_t>(renderPass)
++                  ^ uintptr_t(state.sc.specConstants[DxvkLimits::MaxNumSpecConstants - 1] != 0);
+     key = ((key >> 16) ^ key) * 0x45d9f3bu;
+     key = ((key >> 16) ^ key) * 0x45d9f3bu;
+     key = (key >> 16) ^ key;
+@@ -375,8 +381,9 @@
+   }
+ 
+   VkPipeline DxvkGraphicsPipeline::findFallback(
++    const DxvkGraphicsPipelineStateInfo& state,
+     const DxvkRenderPass*                renderPass) {
+-    uintptr_t key = computeFallbackKey(renderPass);
++    uintptr_t key = computeFallbackKey(state, renderPass);
+     size_t base = size_t(key) & FallbackMapMask;
+ 
+     for (uint32_t i = 0; i < FallbackProbeMax; i++) {
+diff -ruN -x .git -x subprojects -x *.orig -x *.rej -x .hyperwin-patched sarek-clean/src/dxvk/dxvk_graphics.h src-sarek-v1.14.1/src/dxvk/dxvk_graphics.h
+--- sarek-clean/src/dxvk/dxvk_graphics.h	2026-11-27 13:44:15
++++ src-sarek-v1.14.1/src/dxvk/dxvk_graphics.h	2026-11-27 03:26:55
+@@ -289,9 +289,11 @@
+       const DxvkRenderPass*                renderPass);
+ 
+     static uintptr_t computeFallbackKey(
++      const DxvkGraphicsPipelineStateInfo& state,
+       const DxvkRenderPass*                renderPass);
+ 
+     VkPipeline findFallback(
++      const DxvkGraphicsPipelineStateInfo& state,
+       const DxvkRenderPass*                renderPass);
+ 
+     std::atomic<uint32_t>                          m_fallbackEvictCounter { 0 };
+diff -ruN -x .git -x subprojects -x *.orig -x *.rej -x .hyperwin-patched sarek-clean/src/dxvk/dxvk_image.h src-sarek-v1.14.1/src/dxvk/dxvk_image.h
+--- sarek-clean/src/dxvk/dxvk_image.h	2026-11-27 13:44:15
++++ src-sarek-v1.14.1/src/dxvk/dxvk_image.h	2026-11-27 09:08:28
+@@ -323,8 +323,19 @@
+      */
+     HANDLE sharedHandle() const;
+ 
++    /**
++     * \brief HyperWin: read outside the fragment shader
++     *
++     * True once a vertex, tessellation, geometry or compute shader has had this image bound.
++     * Until then, the barriers after a render pass writes it wait for fragment work only
++     * (DxvkContext::hwWideReads), so the next pass's vertex work can overlap on tile-based GPUs.
++     */
++    bool hwWideRead() const { return m_hwWideRead.load(std::memory_order_relaxed); }
++    void setHwWideRead() { m_hwWideRead.store(true, std::memory_order_relaxed); }
++
+   private:
+ 
++    std::atomic<bool>     m_hwWideRead = { false };
+     Rc<vk::DeviceFn>      m_vkd;
+     const DxvkDevice*     m_device;
+     DxvkImageCreateInfo   m_info;
